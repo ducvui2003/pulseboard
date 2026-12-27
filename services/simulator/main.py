@@ -22,6 +22,7 @@ CORS_ORIGINS = [
     for origin in os.getenv("SIMULATOR_CORS_ORIGINS", "*").split(",")
     if origin.strip()
 ] or ["*"]
+ENABLE_CHAOS = os.getenv("ENABLE_CHAOS", "false").lower() == "true"
 
 _seed = os.getenv("SIMULATOR_SEED", "").strip()
 if _seed:
@@ -36,6 +37,31 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Lưu danh sách socket đang kết nối để chaos-console có thể chủ động ngắt từ phía server
+active_ws_clients: set[WebSocket] = set()
+
+if ENABLE_CHAOS:
+
+    @app.get("/chaos/status")
+    async def get_chaos_status():
+        return {
+            "connected_ws_clients": len(active_ws_clients),
+            "msg_per_sec": state["msg_per_sec"],
+            "skip_next_seq": state["skip_next_seq"],
+            "freeze_pong": state["freeze_pong"],
+        }
+
+    @app.post("/chaos/drop-ws")
+    async def drop_all_ws():
+        targets = list(active_ws_clients)
+        for client in targets:
+            try:
+                await client.close(code=1011, reason="Injected chaos disconnect")
+            except Exception:
+                pass
+        return {"dropped": len(targets)}
+
 
 # --- Trạng thái in-memory dùng chung ---
 state = {
@@ -53,13 +79,21 @@ idempotency_cache: dict[str, dict] = {}
 sse_clients: list[asyncio.Queue] = []
 
 
-def build_snapshot_levels(base_price: Decimal) -> tuple[list[list[str]], list[list[str]]]:
+def build_snapshot_levels(
+    base_price: Decimal,
+) -> tuple[list[list[str]], list[list[str]]]:
     bids = [
-        [str((base_price - Decimal(i) * Decimal("0.50")).quantize(Decimal("0.01"))), f"{random.uniform(0.1, 3.0):.3f}"]
+        [
+            str((base_price - Decimal(i) * Decimal("0.50")).quantize(Decimal("0.01"))),
+            f"{random.uniform(0.1, 3.0):.3f}",
+        ]
         for i in range(1, 11)
     ]
     asks = [
-        [str((base_price + Decimal(i) * Decimal("0.50")).quantize(Decimal("0.01"))), f"{random.uniform(0.1, 3.0):.3f}"]
+        [
+            str((base_price + Decimal(i) * Decimal("0.50")).quantize(Decimal("0.01"))),
+            f"{random.uniform(0.1, 3.0):.3f}",
+        ]
         for i in range(1, 11)
     ]
     return bids, asks
@@ -122,7 +156,9 @@ async def create_order(
         d_price = Decimal(req.price)
         d_qty = Decimal(req.qty)
     except InvalidOperation:
-        raise HTTPException(status_code=400, detail="price và qty phải là chuỗi số hợp lệ")
+        raise HTTPException(
+            status_code=400, detail="price và qty phải là chuỗi số hợp lệ"
+        )
 
     if d_price <= 0 or d_qty <= 0 or req.side not in ("BUY", "SELL"):
         raise HTTPException(status_code=400, detail="Tham số lệnh không hợp lệ")
@@ -195,6 +231,7 @@ async def stream_orders():
 @app.websocket("/ws/market")
 async def ws_market(ws: WebSocket):
     await ws.accept()
+    active_ws_clients.add(ws)
 
     async def receive_loop():
         while True:
@@ -255,6 +292,7 @@ async def ws_market(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        active_ws_clients.discard(ws)
         recv_task.cancel()
         try:
             await recv_task
