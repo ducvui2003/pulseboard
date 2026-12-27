@@ -35,3 +35,20 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+
+  chaos-console:
+    build:
+      context: ./apps/chaos-console
+      dockerfile: Dockerfile
+    container_name: pulseboard-chaos-console
+    env_file:
+      - .env
+    environment:
+      CHAOS_CONSOLE_PORT: ${CHAOS_CONSOLE_PORT:-5175}
+      VITE_SIMULATOR_URL: ${VITE_SIMULATOR_URL:-http://localhost:8000}
+    ports:
+      - "${CHAOS_CONSOLE_PORT:-5175}:${CHAOS_CONSOLE_PORT:-5175}"
+    depends_on:
+      simulator:
+        condition: service_healthy
+    restart: unless-stopped
