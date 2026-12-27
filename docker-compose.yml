@@ -1,0 +1,36 @@
+services:
+  simulator:
+    build:
+      context: ./services/simulator
+      dockerfile: Dockerfile
+    container_name: pulseboard-simulator
+    env_file:
+      - .env
+    environment:
+      SIMULATOR_HOST: ${SIMULATOR_HOST:-0.0.0.0}
+      SIMULATOR_PORT: ${SIMULATOR_PORT:-8000}
+      SIMULATOR_RELOAD: ${SIMULATOR_RELOAD:-true}
+      SIMULATOR_LOG_LEVEL: ${SIMULATOR_LOG_LEVEL:-info}
+      SIMULATOR_CORS_ORIGINS: ${SIMULATOR_CORS_ORIGINS:-*}
+      SIMULATOR_DEFAULT_SYMBOL: ${SIMULATOR_DEFAULT_SYMBOL:-BTCUSDT}
+      SIMULATOR_INITIAL_PRICE: ${SIMULATOR_INITIAL_PRICE:-64250.00}
+      SIMULATOR_INITIAL_SEQ: ${SIMULATOR_INITIAL_SEQ:-1000}
+      SIMULATOR_MSG_PER_SEC: ${SIMULATOR_MSG_PER_SEC:-10}
+      SIMULATOR_SEED: ${SIMULATOR_SEED:-}
+    ports:
+      - "${SIMULATOR_PORT:-8000}:${SIMULATOR_PORT:-8000}"
+    volumes:
+      - ./services/simulator:/app
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; port = os.getenv('SIMULATOR_PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/api/depth', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
