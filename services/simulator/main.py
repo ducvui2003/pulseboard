@@ -22,6 +22,7 @@ CORS_ORIGINS = [
     for origin in os.getenv("SIMULATOR_CORS_ORIGINS", "*").split(",")
     if origin.strip()
 ] or ["*"]
+ENABLE_CHAOS = os.getenv("ENABLE_CHAOS", "false").lower() == "true"
 
 _seed = os.getenv("SIMULATOR_SEED", "").strip()
 if _seed:
@@ -37,6 +38,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Lưu danh sách socket đang kết nối để chaos-console có thể chủ động ngắt từ phía server
+active_ws_clients: set[WebSocket] = set()
+
 # --- Trạng thái in-memory dùng chung ---
 state = {
     "symbol": DEFAULT_SYMBOL,
@@ -48,18 +52,72 @@ state = {
     "send_bad_payload_once": False,
 }
 
+if ENABLE_CHAOS:
+
+    class ChaosConfig(BaseModel):
+        msg_per_sec: Optional[int] = None
+        skip_next_seq: Optional[bool] = None
+        freeze_pong: Optional[bool] = None
+        send_bad_payload_once: Optional[bool] = None
+
+    @app.get("/chaos/status")
+    async def get_chaos_status():
+        return {
+            "connected_ws_clients": len(active_ws_clients),
+            "msg_per_sec": state["msg_per_sec"],
+            "skip_next_seq": state["skip_next_seq"],
+            "freeze_pong": state["freeze_pong"],
+            "send_bad_payload_once": state["send_bad_payload_once"],
+        }
+
+    @app.post("/chaos")
+    async def update_chaos(cfg: ChaosConfig):
+        if cfg.msg_per_sec is not None:
+            state["msg_per_sec"] = max(1, min(1000, cfg.msg_per_sec))
+        if cfg.skip_next_seq is not None:
+            state["skip_next_seq"] = cfg.skip_next_seq
+        if cfg.freeze_pong is not None:
+            state["freeze_pong"] = cfg.freeze_pong
+        if cfg.send_bad_payload_once is not None:
+            state["send_bad_payload_once"] = cfg.send_bad_payload_once
+        return {
+            "msg_per_sec": state["msg_per_sec"],
+            "skip_next_seq": state["skip_next_seq"],
+            "freeze_pong": state["freeze_pong"],
+            "send_bad_payload_once": state["send_bad_payload_once"],
+        }
+
+    @app.post("/chaos/drop-ws")
+    async def drop_all_ws():
+        targets = list(active_ws_clients)
+        for client in targets:
+            try:
+                await client.close(code=1011, reason="Injected chaos disconnect")
+            except Exception:
+                pass
+        return {"dropped": len(targets)}
+
+
 orders: dict[str, dict] = {}
 idempotency_cache: dict[str, dict] = {}
 sse_clients: list[asyncio.Queue] = []
 
 
-def build_snapshot_levels(base_price: Decimal) -> tuple[list[list[str]], list[list[str]]]:
+def build_snapshot_levels(
+    base_price: Decimal,
+) -> tuple[list[list[str]], list[list[str]]]:
     bids = [
-        [str((base_price - Decimal(i) * Decimal("0.50")).quantize(Decimal("0.01"))), f"{random.uniform(0.1, 3.0):.3f}"]
+        [
+            str((base_price - Decimal(i) * Decimal("0.50")).quantize(Decimal("0.01"))),
+            f"{random.uniform(0.1, 3.0):.3f}",
+        ]
         for i in range(1, 11)
     ]
     asks = [
-        [str((base_price + Decimal(i) * Decimal("0.50")).quantize(Decimal("0.01"))), f"{random.uniform(0.1, 3.0):.3f}"]
+        [
+            str((base_price + Decimal(i) * Decimal("0.50")).quantize(Decimal("0.01"))),
+            f"{random.uniform(0.1, 3.0):.3f}",
+        ]
         for i in range(1, 11)
     ]
     return bids, asks
@@ -81,13 +139,6 @@ class OrderRequest(BaseModel):
     qty: str
 
 
-class ChaosConfig(BaseModel):
-    msg_per_sec: Optional[int] = None
-    skip_next_seq: Optional[bool] = None
-    freeze_pong: Optional[bool] = None
-    send_bad_payload_once: Optional[bool] = None
-
-
 # --- 1. REST Snapshot & Order API (Idempotency) ---
 @app.get("/api/depth")
 async def get_depth_snapshot(symbol: str = DEFAULT_SYMBOL):
@@ -103,11 +154,11 @@ async def get_depth_snapshot(symbol: str = DEFAULT_SYMBOL):
 async def simulate_order_lifecycle(order_id: str) -> None:
     await asyncio.sleep(0.6)
     orders[order_id]["status"] = "PARTIALLY_FILLED"
-    await broadcast_sse({"type": "order_update", "data": orders[order_id]})
+    await broadcast_sse({"type": "order_update", "data": orders[order_id].copy()})
 
     await asyncio.sleep(0.8)
     orders[order_id]["status"] = "FILLED"
-    await broadcast_sse({"type": "order_update", "data": orders[order_id]})
+    await broadcast_sse({"type": "order_update", "data": orders[order_id].copy()})
 
 
 @app.post("/api/orders")
@@ -122,9 +173,17 @@ async def create_order(
         d_price = Decimal(req.price)
         d_qty = Decimal(req.qty)
     except InvalidOperation:
-        raise HTTPException(status_code=400, detail="price và qty phải là chuỗi số hợp lệ")
+        raise HTTPException(
+            status_code=400, detail="price và qty phải là chuỗi số hợp lệ"
+        )
 
-    if d_price <= 0 or d_qty <= 0 or req.side not in ("BUY", "SELL"):
+    if (
+        not d_price.is_finite()
+        or not d_qty.is_finite()
+        or d_price <= 0
+        or d_qty <= 0
+        or req.side not in ("BUY", "SELL")
+    ):
         raise HTTPException(status_code=400, detail="Tham số lệnh không hợp lệ")
 
     order_id = str(uuid.uuid4())
@@ -142,28 +201,9 @@ async def create_order(
     if idempotency_key:
         idempotency_cache[idempotency_key] = order
 
-    await broadcast_sse({"type": "order_update", "data": order})
+    await broadcast_sse({"type": "order_update", "data": order.copy()})
     asyncio.create_task(simulate_order_lifecycle(order_id))
     return {"duplicate": False, "order": order}
-
-
-# --- 2. Chaos Control API ---
-@app.post("/chaos")
-async def update_chaos(cfg: ChaosConfig):
-    if cfg.msg_per_sec is not None:
-        state["msg_per_sec"] = max(1, min(1000, cfg.msg_per_sec))
-    if cfg.skip_next_seq is not None:
-        state["skip_next_seq"] = cfg.skip_next_seq
-    if cfg.freeze_pong is not None:
-        state["freeze_pong"] = cfg.freeze_pong
-    if cfg.send_bad_payload_once is not None:
-        state["send_bad_payload_once"] = cfg.send_bad_payload_once
-    return {
-        "msg_per_sec": state["msg_per_sec"],
-        "skip_next_seq": state["skip_next_seq"],
-        "freeze_pong": state["freeze_pong"],
-        "send_bad_payload_once": state["send_bad_payload_once"],
-    }
 
 
 # --- 3. SSE Stream (trạng thái đơn hàng 1 chiều) ---
@@ -195,16 +235,20 @@ async def stream_orders():
 @app.websocket("/ws/market")
 async def ws_market(ws: WebSocket):
     await ws.accept()
+    active_ws_clients.add(ws)
 
     async def receive_loop():
-        while True:
-            raw = await ws.receive_text()
-            try:
-                msg = json.loads(raw)
-                if msg.get("type") == "ping" and not state["freeze_pong"]:
-                    await ws.send_json({"type": "pong", "ts": msg.get("ts")})
-            except json.JSONDecodeError:
-                pass
+        try:
+            while True:
+                raw = await ws.receive_text()
+                try:
+                    msg = json.loads(raw)
+                    if msg.get("type") == "ping" and not state["freeze_pong"]:
+                        await ws.send_json({"type": "pong", "ts": msg.get("ts")})
+                except json.JSONDecodeError:
+                    pass
+        except (WebSocketDisconnect, RuntimeError):
+            pass
 
     recv_task = asyncio.create_task(receive_loop())
     try:
@@ -252,9 +296,10 @@ async def ws_market(ws: WebSocket):
                 }
             )
             await asyncio.sleep(1.0 / max(1, state["msg_per_sec"]))
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
+        active_ws_clients.discard(ws)
         recv_task.cancel()
         try:
             await recv_task
